@@ -7,7 +7,7 @@ use self::payload::Payload;
 use super::read::online::Online;
 use super::storage::umount_all_target;
 use duct::cmd;
-use std::fs::File;
+use std::fs::{File, create_dir_all, write};
 use std::io::{BufReader, Error};
 use std::path::Path;
 use std::thread::sleep;
@@ -36,6 +36,53 @@ use tea_partition_generator::tealinux_build_env;
 fn wait() {
     let delay = Duration::from_secs(1);
     sleep(delay);
+}
+
+fn has_nvidia_gpu() -> bool {
+    cmd!("lspci")
+        .stderr_null()
+        .read()
+        .map(|output| output.to_lowercase().contains("nvidia"))
+        .unwrap_or(false)
+}
+
+fn install_nvidia_driver_if_needed() -> Result<(), Error> {
+    if !has_nvidia_gpu() {
+        return Ok(());
+    }
+
+    cmd!(
+        "arch-chroot",
+        "/tealinux-mount",
+        "pacman",
+        "-S",
+        "--noconfirm",
+        "--needed",
+        "nvidia-dkms",
+        "nvidia-utils",
+        "nvidia-settings",
+        "linux-headers"
+    )
+    .run()?;
+
+    create_dir_all("/tealinux-mount/etc/modprobe.d")?;
+
+    write(
+        "/tealinux-mount/etc/modprobe.d/nvidia.conf",
+        "options nvidia_drm modeset=1\n",
+    )?;
+
+    write(
+        "/tealinux-mount/etc/modprobe.d/nvidia-power.conf",
+        "options nvidia NVreg_DynamicPowerManagement=0x02\n",
+    )?;
+
+    write(
+        "/tealinux-mount/etc/modprobe.d/blacklist-nouveau.conf",
+        "blacklist nouveau\noptions nouveau modeset=0\n",
+    )?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -275,6 +322,29 @@ pub async fn start_install(window: Window) {
                 "ERROR",
                 self::payload::Error {
                     message: "Error populating pacman-key".into(),
+                },
+            );
+            return ();
+        }
+    }
+
+    let _ = window.emit(
+        "INSTALL",
+        Payload {
+            percentage: 45,
+            message: "Detecting GPU and preparing graphics driver".into(),
+        },
+    );
+
+    wait();
+
+    match install_nvidia_driver_if_needed() {
+        Ok(_) => (),
+        Err(_) => {
+            let _ = window.emit(
+                "ERROR",
+                self::payload::Error {
+                    message: "Failed configuring NVIDIA driver".into(),
                 },
             );
             return ();
